@@ -2,6 +2,7 @@ package com.example.screentranslator
 
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -31,6 +32,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -42,6 +44,7 @@ import kotlin.math.abs
 class ScreenTranslateService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var prefs: SharedPreferences
     private lateinit var rootFloatingView: FrameLayout
     private lateinit var expandedBar: LinearLayout
     private lateinit var collapsedBubble: TextView
@@ -50,7 +53,9 @@ class ScreenTranslateService : AccessibilityService() {
     private var overlayResultLayout: FrameLayout? = null
 
     private var isAutoMode = false
-    private var isModelReady = false
+    private var isJapaneseMode = false
+    private var isZhModelReady = false
+    private var isJpModelReady = false
     private var isCapturing = false
     private var lastTextSignature = ""
     private var lastCaptureTimeMs = 0L
@@ -58,6 +63,20 @@ class ScreenTranslateService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val networkExecutor = Executors.newCachedThreadPool()
     private val translationCache = ConcurrentHashMap<String, String>()
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+        if (key == "source_lang") {
+            isJapaneseMode = sp.getString("source_lang", "zh") == "ja"
+            handler.post {
+                if (::collapsedBubble.isInitialized) {
+                    collapsedBubble.text = if (isJapaneseMode) "日" else "中"
+                }
+                lastTextSignature = ""
+                removeOverlayResult()
+                ensureOfflineModelReady(isJapaneseMode)
+            }
+        }
+    }
 
     private val autoScanRunnable = Runnable {
         if (isAutoMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -71,17 +90,33 @@ class ScreenTranslateService : AccessibilityService() {
         }
     }
 
-    private val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-    private val offlineTranslator = Translation.getClient(
-        TranslatorOptions.Builder()
-            .setSourceLanguage(TranslateLanguage.CHINESE)
-            .setTargetLanguage(TranslateLanguage.VIETNAMESE)
-            .build()
-    )
+    private val zhRecognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
+    private val jpRecognizer by lazy {
+        TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+    }
+
+    private val zhOfflineTranslator by lazy {
+        Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.CHINESE)
+                .setTargetLanguage(TranslateLanguage.VIETNAMESE)
+                .build()
+        )
+    }
+    private val jpOfflineTranslator by lazy {
+        Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.JAPANESE)
+                .setTargetLanguage(TranslateLanguage.VIETNAMESE)
+                .build()
+        )
+    }
 
     private val ignoredSingleChars = setOf("一", "二", "三", "丨", "十", "口", "人", "八", "厂", "卜", "乂")
 
-    private val gameGlossary = mapOf(
+    private val cnGameGlossary = mapOf(
         "阳间斗技" to "Dương Gian Đấu Kỹ",
         "式神" to "Thức Thần",
         "阵容" to "Đội hình",
@@ -116,8 +151,10 @@ class ScreenTranslateService : AccessibilityService() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        offlineTranslator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener { isModelReady = true }
+        prefs = getSharedPreferences("ScreenTranslatorPrefs", MODE_PRIVATE)
+        isJapaneseMode = prefs.getString("source_lang", "zh") == "ja"
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        ensureOfflineModelReady(isJapaneseMode)
 
         rootFloatingView = object : FrameLayout(this) {
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -145,9 +182,9 @@ class ScreenTranslateService : AccessibilityService() {
         val btnClose = createCircleButton("✕", "#D32F2F")
 
         collapsedBubble = TextView(this).apply {
-            text = "文A"
+            text = if (isJapaneseMode) "日" else "中"
             setTextColor(Color.WHITE)
-            textSize = 12f
+            textSize = 14f
             gravity = Gravity.CENTER
             visibility = View.GONE
             alpha = 0.72f
@@ -238,6 +275,16 @@ class ScreenTranslateService : AccessibilityService() {
         attachDragListener(collapsedBubble, isCollapsedButton = true)
 
         windowManager.addView(rootFloatingView, barParams)
+    }
+
+    private fun ensureOfflineModelReady(useJp: Boolean) {
+        if (useJp && !isJpModelReady) {
+            jpOfflineTranslator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                .addOnSuccessListener { isJpModelReady = true }
+        } else if (!useJp && !isZhModelReady) {
+            zhOfflineTranslator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                .addOnSuccessListener { isZhModelReady = true }
+        }
     }
 
     private fun scheduleAutoRescan(primaryDelayMs: Long, withFollowUp: Boolean) {
@@ -334,6 +381,18 @@ class ScreenTranslateService : AccessibilityService() {
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (resId > 0) resources.getDimensionPixelSize(resId) else 90
     }
+    private fun hasTargetScript(text: String, useJp: Boolean): Boolean {
+        return if (useJp) {
+            text.any {
+                val script = Character.UnicodeScript.of(it.code)
+                script == Character.UnicodeScript.HIRAGANA ||
+                    script == Character.UnicodeScript.KATAKANA ||
+                    script == Character.UnicodeScript.HAN
+            }
+        } else {
+            text.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
+        }
+    }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun captureAndTranslate(isAutoTrigger: Boolean) {
@@ -349,6 +408,8 @@ class ScreenTranslateService : AccessibilityService() {
 
         isCapturing = true
         lastCaptureTimeMs = now
+        val useJpSnapshot = prefs.getString("source_lang", "zh") == "ja"
+        isJapaneseMode = useJpSnapshot
 
         val existingOverlay = overlayResultLayout
         if (!isAutoTrigger) {
@@ -371,7 +432,7 @@ class ScreenTranslateService : AccessibilityService() {
 
                         rootFloatingView.post { rootFloatingView.visibility = View.VISIBLE }
                         if (bitmap != null) {
-                            processImage(bitmap, isAutoTrigger)
+                            processImage(bitmap, isAutoTrigger, useJpSnapshot)
                         } else {
                             rootFloatingView.post {
                                 if (overlayResultLayout === existingOverlay) {
@@ -396,18 +457,20 @@ class ScreenTranslateService : AccessibilityService() {
         }, 70)
     }
 
-    private fun processImage(bitmap: Bitmap, isAutoTrigger: Boolean) {
+    private fun processImage(bitmap: Bitmap, isAutoTrigger: Boolean, useJp: Boolean) {
         val statusBarH = getStatusBarHeight()
         val image = InputImage.fromBitmap(bitmap, 0)
+        val recognizer = if (useJp) jpRecognizer else zhRecognizer
+        val langTag = if (useJp) "ja" else "zh"
+
         recognizer.process(image)
             .addOnSuccessListener { visionText ->
                 isCapturing = false
 
-                val currentSignature = visionText.textBlocks.flatMap { it.lines }
+                val currentSignature = langTag + ":" + visionText.textBlocks.flatMap { it.lines }
                     .filter { line ->
                         val box = line.boundingBox
-                        box != null && box.bottom > statusBarH + 16 &&
-                            line.text.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
+                        box != null && box.bottom > statusBarH + 16 && hasTargetScript(line.text, useJp)
                     }
                     .joinToString("|") { line ->
                         "${line.text.trim()}@${(line.boundingBox?.top ?: 0) / 12}"
@@ -420,7 +483,7 @@ class ScreenTranslateService : AccessibilityService() {
                     }
                     lastTextSignature = currentSignature
                     removeOverlayResult()
-                    renderInPlaceOverlay(visionText.textBlocks, bitmap, statusBarH)
+                    renderInPlaceOverlay(visionText.textBlocks, bitmap, statusBarH, useJp)
                 }
             }
             .addOnFailureListener {
@@ -434,7 +497,8 @@ class ScreenTranslateService : AccessibilityService() {
     private fun renderInPlaceOverlay(
         blocks: List<Text.TextBlock>,
         screenBitmap: Bitmap,
-        statusBarH: Int
+        statusBarH: Int,
+        useJp: Boolean
     ) {
         if (blocks.isEmpty()) return
 
@@ -470,8 +534,24 @@ class ScreenTranslateService : AccessibilityService() {
             val offsetX = loc[0]
             val offsetY = loc[1]
 
-            populateOverlayBoxes(container, blocks, screenBitmap, offsetX, offsetY, statusBarH)
+            populateOverlayBoxes(container, blocks, screenBitmap, offsetX, offsetY, statusBarH, useJp)
         }
+    }
+
+    private fun isLightBackground(bitmap: Bitmap, box: Rect): Boolean {
+        val points = listOf(
+            Pair(box.centerX(), box.top - 2),
+            Pair(box.centerX(), box.bottom + 2),
+            Pair(box.right + 2, box.centerY())
+        )
+        var total = 0.0
+        for ((px, py) in points) {
+            val x = px.coerceIn(0, bitmap.width - 1)
+            val y = py.coerceIn(0, bitmap.height - 1)
+            val pixel = bitmap.getPixel(x, y)
+            total += Color.red(pixel) * 0.299 + Color.green(pixel) * 0.587 + Color.blue(pixel) * 0.114
+        }
+        return (total / points.size) > 140.0
     }
 
     private fun populateOverlayBoxes(
@@ -480,9 +560,11 @@ class ScreenTranslateService : AccessibilityService() {
         screenBitmap: Bitmap,
         offsetX: Int,
         offsetY: Int,
-        statusBarH: Int
+        statusBarH: Int,
+        useJp: Boolean
     ) {
         val screenW = screenBitmap.width
+        val langPrefix = if (useJp) "ja:" else "zh:"
 
         for (block in blocks) {
             for (line in block.lines) {
@@ -490,27 +572,22 @@ class ScreenTranslateService : AccessibilityService() {
                 val rawText = line.text.trim()
 
                 if (box.bottom <= statusBarH + 16) continue
-
-                if (!rawText.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }) {
-                    continue
-                }
-
+                if (!hasTargetScript(rawText, useJp)) continue
                 if (rawText.length == 1 && rawText in ignoredSingleChars) continue
 
-                val sampleX = (box.left - 4).coerceIn(0, screenBitmap.width - 1)
-                val sampleY = box.centerY().coerceIn(0, screenBitmap.height - 1)
-                val pixel = screenBitmap.getPixel(sampleX, sampleY)
-                val brightness = (Color.red(pixel) * 0.299 + Color.green(pixel) * 0.587 + Color.blue(pixel) * 0.114)
-                val isLightBg = brightness > 140
+                val isLightBg = isLightBackground(screenBitmap, box)
 
-                val cleanKey = rawText.replace(Regex("[↓↑↕<>\\s]"), "")
-                val exactMatch = gameGlossary[rawText] ?: gameGlossary[cleanKey]
-                if (exactMatch != null) {
-                    addTranslatedBox(container, exactMatch, box, isLightBg, offsetX, offsetY, screenW)
-                    continue
+                if (!useJp) {
+                    val cleanKey = rawText.replace(Regex("[↓↑↕<>\\s]"), "")
+                    val exactMatch = cnGameGlossary[rawText] ?: cnGameGlossary[cleanKey]
+                    if (exactMatch != null) {
+                        addTranslatedBox(container, exactMatch, box, isLightBg, offsetX, offsetY, screenW)
+                        continue
+                    }
                 }
 
-                val cached = translationCache[rawText]
+                val cacheKey = langPrefix + rawText
+                val cached = translationCache[cacheKey]
                 if (cached != null) {
                     addTranslatedBox(container, cached, box, isLightBg, offsetX, offsetY, screenW)
                     continue
@@ -518,17 +595,20 @@ class ScreenTranslateService : AccessibilityService() {
 
                 translateOnline(
                     text = rawText,
+                    useJp = useJp,
                     onSuccess = { onlineText ->
                         if (overlayResultLayout !== container) return@translateOnline
-                        translationCache[rawText] = onlineText
+                        translationCache[cacheKey] = onlineText
                         addTranslatedBox(container, onlineText, box, isLightBg, offsetX, offsetY, screenW)
                     },
                     onFailure = {
-                        if (isModelReady) {
-                            offlineTranslator.translate(rawText)
+                        val isReady = if (useJp) isJpModelReady else isZhModelReady
+                        if (isReady) {
+                            val offlineClient = if (useJp) jpOfflineTranslator else zhOfflineTranslator
+                            offlineClient.translate(rawText)
                                 .addOnSuccessListener { offlineText ->
                                     if (overlayResultLayout !== container) return@addOnSuccessListener
-                                    translationCache[rawText] = offlineText
+                                    translationCache[cacheKey] = offlineText
                                     addTranslatedBox(container, offlineText, box, isLightBg, offsetX, offsetY, screenW)
                                 }
                         }
@@ -540,14 +620,16 @@ class ScreenTranslateService : AccessibilityService() {
 
     private fun translateOnline(
         text: String,
+        useJp: Boolean,
         onSuccess: (String) -> Unit,
         onFailure: () -> Unit
     ) {
         networkExecutor.execute {
             var conn: HttpURLConnection? = null
             try {
+                val sl = if (useJp) "ja" else "zh-CN"
                 val encoded = URLEncoder.encode(text, "UTF-8")
-                val urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=$encoded"
+                val urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=vi&dt=t&q=$encoded"
                 conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     setRequestProperty("User-Agent", "Mozilla/5.0")
                     connectTimeout = 4000
@@ -648,6 +730,9 @@ class ScreenTranslateService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::prefs.isInitialized) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        }
         cancelAutoTimers()
         removeOverlayResult()
         if (::rootFloatingView.isInitialized) {
